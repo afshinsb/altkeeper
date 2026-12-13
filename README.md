@@ -12,7 +12,7 @@ One Bonjour advertisement serves all enrolled phones. Different phones can refre
 
 ## Install on Linux with Docker
 
-The [0.6.0-plus.1 experimental preview](https://github.com/afshinsb/altkeeper/releases/tag/v0.6.0-plus.1) ships native builds and a Docker image for Linux x64 and ARM64. For a fresh Docker installation, start from the matching source checkout and use the included Compose example.
+Check the [0.6.0-plus.1 experimental preview release page](https://github.com/afshinsb/altkeeper/releases/tag/v0.6.0-plus.1) for availability, native builds, and the Docker image for Linux x64 and ARM64. For a fresh Docker installation, start from the matching source checkout and use the included Compose example.
 
 ```sh
 sudo install -d -m 700 -o "$(id -u)" -g "$(id -g)" /var/lib/altkeeper
