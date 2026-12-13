@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import tarfile
@@ -25,8 +26,16 @@ def sha(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def write(archive, name, data):
+def write(archive, name, data=None):
     entry = tarfile.TarInfo(name)
+    entry.uid = os.getuid()
+    entry.gid = os.getgid()
+    entry.uname = entry.gname = ""
+    if data is None:
+        entry.type = tarfile.DIRTYPE
+        entry.mode = 0o755
+        archive.addfile(entry)
+        return
     entry.size = len(data)
     entry.mode = 0o644
     archive.addfile(entry, io.BytesIO(data))
@@ -35,6 +44,9 @@ def write(archive, name, data):
 def assemble(directory, output):
     fingerprints = set()
     with tarfile.open(output, "w") as destination:
+        # Older Skopeo versions try to chown implied parent directories to root.
+        write(destination, "blobs")
+        write(destination, "blobs/sha256")
 
         def copy_blob(source, descriptor):
             digest = descriptor["digest"]

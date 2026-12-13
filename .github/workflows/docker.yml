@@ -79,7 +79,25 @@ jobs:
           pattern: preview-oci-*
           path: images
           merge-multiple: true
-      - run: python3 scripts/assemble-preview-oci.py images preview.oci.tar
+      - name: Test archive ownership and assemble the OCI index
+        run: |
+          python3 -m unittest discover -s scripts -p test_assemble_preview_oci.py
+          python3 scripts/assemble-preview-oci.py images preview.oci.tar
+      - name: Inspect and copy both images with unprivileged Skopeo
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          echo "Validating as UID $(id -u), GID $(id -g)."
+          skopeo --version
+          archive=oci-archive:preview.oci.tar:preview
+          skopeo inspect --raw "$archive" > "$RUNNER_TEMP/preview-index.json"
+          jq -e '.mediaType == "application/vnd.oci.image.index.v1+json" and
+            ([.manifests[].platform | "\(.os)/\(.architecture)"] | sort) ==
+            ["linux/amd64", "linux/arm64"]' "$RUNNER_TEMP/preview-index.json" >/dev/null
+          local_oci="oci:$RUNNER_TEMP/preview-copy:preview"
+          skopeo copy --all --preserve-digests "$archive" "$local_oci"
+          skopeo inspect --raw "$local_oci" > "$RUNNER_TEMP/copied-index.json"
+          cmp "$RUNNER_TEMP/preview-index.json" "$RUNNER_TEMP/copied-index.json"
       - uses: actions/upload-artifact@v7
         with:
           name: verified-preview-index
