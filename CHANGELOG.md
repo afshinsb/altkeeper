@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased - Multi-Device fork
+## 0.6.0-plus.1 - Experimental preview
 
 - Route AltStore requests by an authenticated device registration. Enroll new or replaced pairings automatically and pin a device for each installation connection.
 - Serialize operations per device and keep AltServer Anisette shared. Reject missing, unknown, conflicting, and mismatched identifiers.
 - Keep routing diagnostics free of raw UDIDs and provisioning payloads. Limit Apple authentication diagnostics to transport metadata.
-- Keep release updates opt-in for native fork builds. No fork release or packaged image is published with this branch.
+- Keep release updates opt-in for native fork builds. Preview Docker images use the exact version and full commit SHA tags.
+- Physical simultaneous two-iPhone **Refresh All** acceptance testing is pending.
 
 ## 0.6.0
 

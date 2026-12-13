@@ -12,10 +12,9 @@ One Bonjour advertisement serves all enrolled phones. Different phones can refre
 
 ## Install on Linux with Docker
 
-Build from this feature branch. The fork has no tagged release or prebuilt images yet. The following commands are for a fresh installation.
+The [0.6.0-plus.1 experimental preview](https://github.com/afshinsb/altkeeper/releases/tag/v0.6.0-plus.1) ships native builds and a Docker image for Linux x64 and ARM64. For a fresh Docker installation, start from the matching source checkout and use the included Compose example.
 
 ```sh
-docker build -t altkeeper:latest .
 sudo install -d -m 700 -o "$(id -u)" -g "$(id -g)" /var/lib/altkeeper
 umask 077
 touch /var/lib/altkeeper/.env
@@ -24,7 +23,7 @@ cp examples/docker-compose.yml /var/lib/altkeeper/compose.yaml
 cd /var/lib/altkeeper
 ```
 
-For a fresh installation, put `ALTKEEPER_DATA_DIR=/var/lib/altkeeper` and a strong `ALTKEEPER_WEB_PIN` in `.env`, then run `docker compose up -d`. For upgrades, preserve the existing data directory and PIN. The example uses Linux host networking so AltStore can discover the server over Bonjour.
+Put `ALTKEEPER_IMAGE=ghcr.io/afshinsb/altkeeper:0.6.0-plus.1`, `ALTKEEPER_DATA_DIR=/var/lib/altkeeper`, and a strong `ALTKEEPER_WEB_PIN` in `.env`, then run `docker compose up -d`. To build from source, use `docker build -t altkeeper:0.6.0-plus.1 .` and set `ALTKEEPER_IMAGE=altkeeper:0.6.0-plus.1` instead. For upgrades, preserve the existing data directory and PIN. The example uses Linux host networking so AltStore can discover the server over Bonjour.
 
 Open the dashboard on the server's LAN address, TCP 8787. The stock AltServer port is TCP 49500. Keep both ports on a trusted network. The web dashboard uses HTTP, and the AltServer protocol has no client authentication. Local Anisette defaults to loopback on TCP 8788.
 
@@ -39,6 +38,7 @@ Open the dashboard on the server's LAN address, TCP 8787. The stock AltServer po
 
 - The automated Linux suite covers routing, enrollment, pairing isolation, concurrent requests, single-device behavior, and Anisette. Run `cargo test --locked` to check your build.
 - The earlier deployment verified that both physical phones could be reached through their own pairing records. A near-simultaneous two-phone **Refresh All** acceptance test on this public branch remains unverified.
+- See the [experimental preview guide](docs/experimental-preview.md) for native installation and checksum verification. The release page links the platform and Docker validation runs.
 - The dashboard still manages device-specific accounts and optional independent renewals. An independent renewal requires the relevant Apple account. Normal AltServer refresh uses the account on the phone.
 - This project uses private Apple protocols. iOS and AltStore changes can affect discovery, pairing, or provisioning. See [troubleshooting and rollback](docs/multi-device.md) and the [security guide](docs/security.md).
 

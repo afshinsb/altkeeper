@@ -7,7 +7,7 @@
 # La pagina web rimane in inglese indipendentemente dalla lingua della CLI.
 services:
   altkeeper:
-    image: altkeeper:latest
+    image: ${ALTKEEPER_IMAGE:-altkeeper:latest}
     container_name: altkeeper
     restart: unless-stopped
     network_mode: host

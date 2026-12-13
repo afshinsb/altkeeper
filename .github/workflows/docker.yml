@@ -1,188 +1,154 @@
-# Prova il codice e pubblica l'immagine Docker su GitHub Container Registry (ghcr.io).
-#
-# - Pull request: esegue i test Linux e Windows e compila il Dockerfile per amd64, senza pubblicare immagini.
-# - Push su main: pubblica `latest` e `sha-<commit>` per amd64 e arm64.
-# - Tag `vX.Y.Z` (per esempio `git tag v0.2.0 && git push --tags`): pubblica `X.Y.Z`, `X.Y` e
-#   `latest`, per amd64 e arm64 (build nativi paralleli, senza QEMU).
-#
-# L'immagine: ghcr.io/<utente>/altkeeper. Se il repo è privato lo è anche il pacchetto: per
-# usarlo da un server serve `docker login ghcr.io` con un token che possa leggere i pacchetti,
-# oppure si rende pubblico il pacchetto dalle impostazioni del pacchetto su GitHub.
-name: docker
+name: Preview Docker images
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
+    branches: [feature/automatic-multi-device-routing]
   workflow_dispatch:
+    inputs:
+      native_run_id:
+        description: Successful Preview native artifacts run for this commit
+        type: string
+        default: ""
+      docker_run_id:
+        description: Successful Preview Docker images validation run for this commit
+        type: string
+        default: ""
+
+permissions:
+  contents: read
 
 concurrency:
-  group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  group: preview-docker-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  test:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - name: Check localized web UI
-        run: node scripts/check-web-ui.cjs
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
-      # The root test run does not include the vendored isideload unit tests.
-      - run: cargo test --locked -p isideload --lib
-      - name: Check English CLI help
-        run: |
-          ALTKEEPER_LANG=en cargo run --locked -- --help | grep '^usage: altkeeper'
-      - name: Check Italian CLI help
-        run: |
-          ALTKEEPER_LANG=it cargo run --locked -- --help | grep '^uso: altkeeper'
-
-  test-windows:
-    runs-on: windows-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - name: Check localized web UI
-        run: node scripts/check-web-ui.cjs
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
-      # The root test run does not include the vendored isideload unit tests.
-      - run: cargo test --locked -p isideload --lib
-      - name: Check English CLI help
-        shell: pwsh
-        run: |
-          $env:ALTKEEPER_LANG = "en"
-          $output = cargo run --locked -- --help
-          if ($LASTEXITCODE -ne 0 -or -not ($output -match '^usage: altkeeper')) { throw "English CLI help failed: $output" }
-      - name: Check Italian CLI help
-        shell: pwsh
-        run: |
-          $env:ALTKEEPER_LANG = "it"
-          $output = cargo run --locked -- --help
-          if ($LASTEXITCODE -ne 0 -or -not ($output -match '^uso: altkeeper')) { throw "Italian CLI help failed: $output" }
-
-  build-pr:
-    if: github.event_name == 'pull_request'
-    needs: [test, test-windows]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
+  validate-images:
+    if: github.event_name == 'push' || (inputs.native_run_id == '' && inputs.docker_run_id == '')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
-          push: false
-          cache-from: type=gha,scope=altkeeper-amd64
+          platforms: linux/${{ matrix.arch }}
+          tags: altkeeper-preview-audit:local
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=0.6.0-plus.1
+          outputs: |
+            type=docker,dest=/tmp/altkeeper-${{ matrix.arch }}.docker.tar
+            type=oci,dest=/tmp/altkeeper-${{ matrix.arch }}.oci.tar
+      - name: Start the tested image on an isolated network
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker load --input "/tmp/altkeeper-$ARCH.docker.tar"
+          test "$(docker image inspect --format '{{.Architecture}}' altkeeper-preview-audit:local)" = "$ARCH"
+          test "$(docker run --rm --network none altkeeper-preview-audit:local --version)" = "altkeeper 0.6.0-plus.1"
+          container=$(docker run -d --network none --tmpfs /data \
+            -e ALTKEEPER_WEB_PIN=synthetic-preview-pin -e ALTKEEPER_NO_USB=1 \
+            altkeeper-preview-audit:local serve --bind 127.0.0.1:8787 --altserver)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          for attempt in $(seq 1 20); do
+            http=$(docker exec "$container" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/ || true)
+            if [ "$http" = 401 ]; then
+              echo "Isolated Docker startup passed on linux/$ARCH."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "The dashboard never reached its PIN prompt."
+          exit 1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: preview-oci-${{ matrix.arch }}
+          path: /tmp/altkeeper-${{ matrix.arch }}.oci.tar
+          if-no-files-found: error
+          retention-days: 7
 
-  image:
-    # Build architectures concurrently on native runners for publishing.
-    if: github.event_name != 'pull_request'
-    needs: [test, test-windows]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            platform: linux/amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            platform: linux/arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+  verify-index:
+    needs: [validate-images]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: preview-oci-*
+          path: images
+          merge-multiple: true
+      - run: python3 scripts/assemble-preview-oci.py images preview.oci.tar
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-preview-index
+          path: preview.oci.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-image:
+    if: github.event_name == 'workflow_dispatch' && inputs.native_run_id != '' && inputs.docker_run_id != ''
+    runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
-      # No QEMU: Rust is compiled natively for each target.
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: image-name
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      - id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ steps.image-name.outputs.image }}
-      - id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          # Immutable per-arch pushes; only the final manifest receives tags.
-          outputs: type=image,name=${{ steps.image-name.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=altkeeper-${{ matrix.arch }}
-          cache-to: type=gha,scope=altkeeper-${{ matrix.arch }},mode=max
-      - name: Export image digest
+      - name: Require successful same-commit native and Docker gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE_RUN: ${{ inputs.native_run_id }}
+          DOCKER_RUN: ${{ inputs.docker_run_id }}
         run: |
-          mkdir -p "${RUNNER_TEMP}/digests"
-          digest="${{ steps.build.outputs.digest }}"
-          test -n "${digest}"
-          touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: digests-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  image-manifest:
-    # Publish tags only after both architecture builds succeed.
-    if: github.event_name != 'pull_request'
-    needs: [image]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
+          set -euo pipefail
+          check() {
+            [[ "$1" =~ ^[0-9]+$ ]]
+            gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$1" |
+              jq -e --arg path ".github/workflows/$2.yml" --arg sha "$GITHUB_SHA" \
+                '.conclusion == "success" and .head_sha == $sha and .path == $path and .event == "push"' >/dev/null
+          }
+          check "$NATIVE_RUN" release
+          check "$DOCKER_RUN" docker
+          test -z "$(git ls-remote --refs origin refs/tags/v0.6.0-plus.1)"
+          echo "IMAGE=ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v7
         with:
-          path: ${{ runner.temp }}/digests
-          pattern: digests-*
-          merge-multiple: true
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: image-name
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      - id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ steps.image-name.outputs.image }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
-            type=sha
-      - name: Create multi-platform manifest
-        working-directory: ${{ runner.temp }}/digests
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.docker_run_id }}
+          name: verified-preview-index
+          path: images
+      - name: Publish only the preview and full-commit image tags
         env:
-          DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+          GHCR_TOKEN: ${{ github.token }}
         run: |
-          # Never publish a partial multi-architecture manifest.
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 2
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ steps.image-name.outputs.image }}@sha256:%s ' *)
-      - name: Inspect published manifest
-        env:
-          DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
-        run: |
-          docker buildx imagetools inspect "$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo
+          printf '%s' "$GHCR_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          archive="oci-archive:images/preview.oci.tar:preview"
+          skopeo inspect --raw "$archive" > index.json
+          jq -e '([.manifests[].platform | "\(.os)/\(.architecture)"] | sort) == ["linux/amd64", "linux/arm64"]' index.json >/dev/null
+          for tag in "sha-$GITHUB_SHA" 0.6.0-plus.1; do
+            if skopeo inspect --raw "docker://$IMAGE:$tag" > /dev/null 2> inspect-error; then
+              echo "Refusing to overwrite $IMAGE:$tag"; exit 1
+            fi
+            grep -Eqi 'manifest unknown|name unknown|requested access to the resource is denied' inspect-error || { cat inspect-error; exit 1; }
+          done
+          for tag in "sha-$GITHUB_SHA" 0.6.0-plus.1; do
+            skopeo copy --all --preserve-digests "$archive" "docker://$IMAGE:$tag"
+            skopeo inspect --raw "docker://$IMAGE:$tag" > remote-index.json
+            cmp index.json remote-index.json
+            echo "$IMAGE:$tag sha256:$(sha256sum index.json | cut -d' ' -f1)"
+          done

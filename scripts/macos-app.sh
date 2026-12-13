@@ -12,6 +12,7 @@ set -euo pipefail
 
 bin=${1:?binario}
 version=${2:?versione}
+bundle_version=${version%%-*}
 out=${3:?cartella di uscita}
 root=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -47,8 +48,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AltKeeper</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleShortVersionString</key><string>${version}</string>
-  <key>CFBundleVersion</key><string>${version}</string>
+  <key>CFBundleShortVersionString</key><string>${bundle_version}</string>
+  <key>CFBundleVersion</key><string>${bundle_version}</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
