@@ -14,6 +14,8 @@ Add and pair each iPhone once. Ensure both are on home Wi-Fi, then use **Refresh
 
 ## Validation and limitations
 
-The publication gates require native builds and tests for Windows x64, macOS Intel and Apple Silicon, and Linux x64 and ARM64. The release will link to the completed validation runs. Docker images must pass isolated startup on both Linux architectures. Physical simultaneous two-iPhone **Refresh All** acceptance testing is still pending.
+The automated protocol tests cover authenticated device enrollment with test fixtures, distinct pairings, concurrent requests to different profiles, same-profile serialization, and rejection of unknown or conflicting UDIDs. Those tests exercise routing without physical phones. Physical simultaneous two-iPhone **Refresh All** acceptance testing is still pending.
+
+The publication gates require native builds and tests for Windows x64, macOS Intel and Apple Silicon, and Linux x64 and ARM64. Docker images must pass isolated startup on both Linux architectures. See the release notes for the completed validation runs.
 
 The preview relies on private Apple protocols and behavior can change with iOS or AltStore updates. Keep AltServer and the dashboard on a trusted LAN and Local Anisette on loopback. The AltServer protocol has no client authentication. Back up the protected data directory before upgrading. See [security guidance](security.md) and [recovery and rollback](multi-device.md).

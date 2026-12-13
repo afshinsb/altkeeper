@@ -4,15 +4,6 @@ on:
   push:
     branches: [feature/automatic-multi-device-routing]
   workflow_dispatch:
-    inputs:
-      native_run_id:
-        description: Successful Preview native artifacts run for this commit
-        type: string
-        default: ""
-      docker_run_id:
-        description: Successful Preview Docker images validation run for this commit
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -23,7 +14,6 @@ concurrency:
 
 jobs:
   validate-images:
-    if: github.event_name == 'push' || (inputs.native_run_id == '' && inputs.docker_run_id == '')
     strategy:
       fail-fast: false
       matrix:
@@ -96,59 +86,3 @@ jobs:
           path: preview.oci.tar
           if-no-files-found: error
           retention-days: 7
-
-  publish-image:
-    if: github.event_name == 'workflow_dispatch' && inputs.native_run_id != '' && inputs.docker_run_id != ''
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v7
-      - name: Require successful same-commit native and Docker gates
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NATIVE_RUN: ${{ inputs.native_run_id }}
-          DOCKER_RUN: ${{ inputs.docker_run_id }}
-        run: |
-          set -euo pipefail
-          check() {
-            [[ "$1" =~ ^[0-9]+$ ]]
-            gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$1" |
-              jq -e --arg path ".github/workflows/$2.yml" --arg sha "$GITHUB_SHA" \
-                '.conclusion == "success" and .head_sha == $sha and .path == $path and .event == "push"' >/dev/null
-          }
-          check "$NATIVE_RUN" release
-          check "$DOCKER_RUN" docker
-          test -z "$(git ls-remote --refs origin refs/tags/v0.6.0-plus.1)"
-          echo "IMAGE=ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.docker_run_id }}
-          name: verified-preview-index
-          path: images
-      - name: Publish only the preview and full-commit image tags
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y skopeo
-          printf '%s' "$GHCR_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          archive="oci-archive:images/preview.oci.tar:preview"
-          skopeo inspect --raw "$archive" > index.json
-          jq -e '([.manifests[].platform | "\(.os)/\(.architecture)"] | sort) == ["linux/amd64", "linux/arm64"]' index.json >/dev/null
-          for tag in "sha-$GITHUB_SHA" 0.6.0-plus.1; do
-            if skopeo inspect --raw "docker://$IMAGE:$tag" > /dev/null 2> inspect-error; then
-              echo "Refusing to overwrite $IMAGE:$tag"; exit 1
-            fi
-            grep -Eqi 'manifest unknown|name unknown|requested access to the resource is denied' inspect-error || { cat inspect-error; exit 1; }
-          done
-          for tag in "sha-$GITHUB_SHA" 0.6.0-plus.1; do
-            skopeo copy --all --preserve-digests "$archive" "docker://$IMAGE:$tag"
-            skopeo inspect --raw "docker://$IMAGE:$tag" > remote-index.json
-            cmp index.json remote-index.json
-            echo "$IMAGE:$tag sha256:$(sha256sum index.json | cut -d' ' -f1)"
-          done

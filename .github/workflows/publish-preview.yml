@@ -1,0 +1,178 @@
+# Publication uses the verified artifacts from two successful push-triggered runs.
+name: Publish experimental preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      native_run_id:
+        description: Successful Preview native artifacts run ID for the branch HEAD
+        type: string
+        required: true
+      docker_run_id:
+        description: Successful Preview Docker images run ID for the branch HEAD
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: publish-preview-0.6.0-plus.1
+  cancel-in-progress: false
+
+env:
+  TAG: v0.6.0-plus.1
+  NATIVE_RUN: ${{ inputs.native_run_id }}
+  DOCKER_RUN: ${{ inputs.docker_run_id }}
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/feature/automatic-multi-device-routing'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check branch HEAD, run identities, and release availability
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head=$(git ls-remote --refs origin "$GITHUB_REF" | cut -f1)
+          test "$head" = "$GITHUB_SHA"
+          check_run() {
+            [[ "$1" =~ ^[1-9][0-9]*$ ]]
+            gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$1" |
+              jq -e --arg path ".github/workflows/$2.yml" --arg sha "$GITHUB_SHA" \
+                --arg branch "$GITHUB_REF_NAME" --arg repo "$GITHUB_REPOSITORY" '
+                  .status == "completed" and .conclusion == "success" and .event == "push"
+                  and .head_sha == $sha and .head_branch == $branch and .path == $path
+                  and .head_repository.full_name == $repo' >/dev/null
+          }
+          check_run "$NATIVE_RUN" release
+          check_run "$DOCKER_RUN" docker
+          tags=$(git ls-remote --refs origin "refs/tags/$TAG")
+          test -z "$tags"
+          gh api --paginate --slurp "/repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -e --arg tag "$TAG" 'all(.[][]; .tag_name != $tag)' >/dev/null
+          echo "IMAGE=ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.native_run_id }}
+          name: verified-preview-assets
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.docker_run_id }}
+          name: verified-preview-index
+          path: images
+      - name: Revalidate the staged artifacts and OCI index
+        run: |
+          set -euo pipefail
+          test -f dist/SHA256SUMS
+          python3 scripts/verify-preview-assets.py "$TAG" dist
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo
+          skopeo inspect --raw oci-archive:images/preview.oci.tar:preview > expected-index.json
+          jq -e '.mediaType == "application/vnd.oci.image.index.v1+json" and
+            ([.manifests[].platform | "\(.os)/\(.architecture)"] | sort) ==
+            ["linux/amd64", "linux/arm64"]' expected-index.json >/dev/null
+          echo "IMAGE_DIGEST=sha256:$(sha256sum expected-index.json | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - name: Stage the prerelease and verify every uploaded asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head=$(git ls-remote --refs origin "$GITHUB_REF" | cut -f1)
+          test "$head" = "$GITHUB_SHA"
+          source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          blob="$source/blob/$GITHUB_SHA"
+          tail -n +3 docs/experimental-preview.md | sed \
+            -e "s|(../README.md#|($blob/README.md#|g" \
+            -e "s|(security.md)|($blob/docs/security.md)|g" \
+            -e "s|(multi-device.md)|($blob/docs/multi-device.md)|g" > release-notes.md
+          {
+            printf '\nNative builds and tests passed. Windows and macOS each skipped the opt-in live-update network test.\n'
+            printf '\n[Native validation](%s/actions/runs/%s) · [Docker validation](%s/actions/runs/%s)\n' \
+              "$source" "$NATIVE_RUN" "$source" "$DOCKER_RUN"
+            printf '\nThe Linux AMD64 and ARM64 images share the index %s at tags %s and %s.\n' \
+              "$(printf '\x60%s@%s\x60' "$IMAGE" "$IMAGE_DIGEST")" \
+              "$(printf '\x60%s\x60' "${TAG#v}")" "$(printf '\x60sha-%s\x60' "$GITHUB_SHA")"
+            printf '\n[MIT license](%s/LICENSE) · [Third-party notices](%s/THIRD-PARTY-NOTICES.md)\n' "$blob" "$blob"
+          } >> release-notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --draft --prerelease --latest=false \
+            --title 'AltKeeper Multi-Device 0.6.0-plus.1 — Experimental Preview' \
+            --notes-file release-notes.md dist/*
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,targetCommitish |
+            jq -e --arg sha "$GITHUB_SHA" '.isDraft and .isPrerelease and .targetCommitish == $sha' >/dev/null
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*' --dir uploaded
+          diff --brief --recursive dist uploaded
+          python3 scripts/verify-preview-assets.py "$TAG" uploaded
+      - name: Publish and verify the two preview image tags
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head=$(git ls-remote --refs origin "$GITHUB_REF" | cut -f1)
+          test "$head" = "$GITHUB_SHA"
+          printf '%s' "$GHCR_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for tag in "sha-$GITHUB_SHA" "${TAG#v}"; do
+            if skopeo inspect --raw "docker://$IMAGE:$tag" >/dev/null 2>inspect-error; then
+              echo "Refusing to overwrite $IMAGE:$tag"
+              exit 1
+            fi
+            if ! grep -Eqi 'manifest unknown|name unknown|requested access to the resource is denied' inspect-error; then
+              cat inspect-error
+              exit 1
+            fi
+          done
+          for tag in "sha-$GITHUB_SHA" "${TAG#v}"; do
+            skopeo copy --all --preserve-digests oci-archive:images/preview.oci.tar:preview "docker://$IMAGE:$tag"
+            skopeo inspect --raw "docker://$IMAGE:$tag" > registry-index.json
+            cmp expected-index.json registry-index.json
+            echo "$IMAGE:$tag $IMAGE_DIGEST"
+          done
+          skopeo logout ghcr.io
+      - name: Require both image tags to be publicly pullable
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 36); do
+            if skopeo inspect --no-creds --raw "docker://$IMAGE:${TAG#v}" > public-index.json \
+              && skopeo inspect --no-creds --raw "docker://$IMAGE:sha-$GITHUB_SHA" > public-sha-index.json; then
+              cmp expected-index.json public-index.json
+              cmp expected-index.json public-sha-index.json
+              jq -r '.manifests[].digest' public-index.json | while read -r digest; do
+                actual=$(skopeo inspect --no-creds --raw "docker://$IMAGE@$digest" | sha256sum | cut -d' ' -f1)
+                test "sha256:$actual" = "$digest"
+              done
+              exit 0
+            fi
+            if [ "$attempt" = 1 ]; then
+              echo "Waiting for public GHCR access. For a new package, check its visibility in GitHub Packages."
+            fi
+            sleep 10
+          done
+          echo 'The preview images are unavailable to anonymous pulls.'
+          exit 1
+      - name: Publish and verify the GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head=$(git ls-remote --refs origin "$GITHUB_REF" | cut -f1)
+          test "$head" = "$GITHUB_SHA"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,targetCommitish,url |
+            jq -er --arg sha "$GITHUB_SHA" 'select((.isDraft | not) and .isPrerelease and .targetCommitish == $sha).url'
+          tag_commit=$(git ls-remote --refs origin "refs/tags/$TAG" | cut -f1)
+          test "$tag_commit" = "$GITHUB_SHA"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*' --dir published
+          diff --brief --recursive dist published
+          python3 scripts/verify-preview-assets.py "$TAG" published
