@@ -96,6 +96,24 @@ pub fn line(msg: &str) {
     sink().record(&l);
 }
 
+// Device logs never enter the shared dashboard log or the container's stdout.
+pub fn device_line(dir: &Path, message: &str) {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    static DEVICES: LazyLock<Mutex<HashMap<PathBuf, Sink>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let mut devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join("altserver-device.log");
+    let sink = devices.entry(path.clone()).or_insert_with(|| {
+        let mut sink = Sink::new(MAX_FILE);
+        sink.open(path);
+        sink
+    });
+    sink.record(&stamp(chrono::Local::now(), message));
+}
+
 // La usano solo il tray e gli aggiornamenti (Windows).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn err(msg: &str) {

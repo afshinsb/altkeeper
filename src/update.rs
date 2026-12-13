@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-const LATEST: &str = "https://api.github.com/repos/BartolomeoRusso9/altkeeper/releases/latest";
 /// Windows executable asset: `AltKeeper-v<version>-Windows-x64.exe`, with a matching `.sha256`.
 const EXE_PREFIX: &str = "AltKeeper-";
 const EXE_SUFFIX: &str = "-Windows-x64.exe";
@@ -82,7 +81,10 @@ fn get_json(url: &str) -> Result<Option<Value>, String> {
 
 /// L'ultima release, se è più nuova di quella in uso.
 pub fn check() -> Result<Option<Release>, String> {
-    let v = get_json(LATEST)?;
+    let Some(repository) = option_env!("ALTKEEPER_RELEASE_REPOSITORY") else {
+        return Ok(None);
+    };
+    let v = get_json(&format!("https://api.github.com/repos/{repository}/releases/latest"))?;
     Ok(v.as_ref()
         .and_then(parse_release)
         .filter(|r| newer(env!("CARGO_PKG_VERSION"), &r.tag)))

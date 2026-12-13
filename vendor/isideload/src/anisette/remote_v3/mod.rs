@@ -310,7 +310,7 @@ impl RemoteV3AnisetteProvider {
                 WsMessage::Text(t) => t,
             };
 
-            debug!("Received provisioning message: {}", text);
+            debug!("Received Anisette provisioning message");
             let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
 
             match provision_msg {

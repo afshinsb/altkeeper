@@ -80,8 +80,8 @@ Apple ID. Ogni profilo conserva account, pairing, indirizzi salvati, impostazion
 log e backup separati. Il profilo predefinito mantiene i dati esistenti; i nuovi profili sono
 salvati in `devices/`.
 
-AltServer resta un singolo servizio di rete e usa il profilo dispositivo selezionato. Non avviare
-più copie di AltKeeper per servire più profili contemporaneamente.
+AltServer resta un singolo servizio di rete e instrada i rinnovi usando l?UDID registrato.
+Il profilo selezionato controlla le operazioni della pagina web. Vedi la [guida multi-dispositivo](../multi-device.md).
 
 ## Rimuovi e ripristina profili
 

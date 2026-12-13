@@ -534,6 +534,10 @@ async fn ask_pin() -> String {
 
 /// Si collega al telefono via Wi-Fi con un pairing remoto già esistente.
 pub async fn connect(addr: SocketAddr, pairing_path: &str) -> Result<PhoneLink, String> {
+    connect_wifi(addr, pairing_path, false).await
+}
+
+async fn connect_wifi(addr: SocketAddr, pairing_path: &str, verify_only: bool) -> Result<PhoneLink, String> {
     if !Path::new(pairing_path).exists() {
         return Err(crate::tr!(
             format!("manca il pairing remoto {pairing_path}: crealo con `altkeeper pair-usb`"),
@@ -546,10 +550,13 @@ pub async fn connect(addr: SocketAddr, pairing_path: &str) -> Result<PhoneLink, 
 
     let tcp = TcpStream::connect(addr).await.map_err(dbg)?;
     let mut client = RemotePairingClient::new(RpPairingSocket::new(tcp), HOST_NAME);
-    client
-        .connect(&mut pf, || async { ask_pin().await })
-        .await
-        .map_err(|e| {
+    let verified = if verify_only {
+        client.attempt_pair_verify().await.map_err(dbg)?;
+        client.validate_pairing(&mut pf).await
+    } else {
+        client.connect(&mut pf, ask_pin).await
+    };
+    verified.map_err(|e| {
             crate::tr!(
                 format!("pairing con l'iPhone non riuscito ({e:?}). Se il telefono non riconosce questo pairing, rifallo con `altkeeper pair-usb`"),
                 format!("iPhone pairing failed ({e:?}). If the phone does not recognize the pairing, repeat `altkeeper pair-usb`")
@@ -732,7 +739,7 @@ async fn auto_pair_monitor() {
                         attempted.insert(udid);
                         continue;
                     }
-                    let Some(_work) = crate::altserver::try_phone_lock() else {
+                    let Some(_work) = crate::altserver_routes::try_lock(Path::new(".")) else {
                         continue;
                     };
                     if !auto_pair_enabled() {
@@ -808,6 +815,21 @@ async fn pairing_file_valid(path: &Path) -> bool {
 /// solo che il telefono si fidi già del computer ("Registra"), non il pairing remoto.
 /// `Ok(None)` = nessun telefono su USB (o usbmuxd non c'è): si prosegue in Wi-Fi.
 pub async fn connect_usb(say: &mut impl FnMut(&str)) -> Result<Option<PhoneLink>, String> {
+    connect_usb_matching(None, false, say).await
+}
+
+pub async fn connect_usb_target(
+    expected: Option<&str>,
+    say: &mut impl FnMut(&str),
+) -> Result<Option<PhoneLink>, String> {
+    connect_usb_matching(expected, true, say).await
+}
+
+async fn connect_usb_matching(
+    expected: Option<&str>,
+    require_unique: bool,
+    say: &mut impl FnMut(&str),
+) -> Result<Option<PhoneLink>, String> {
     if crate::env::is_set("NO_USB") {
         return Ok(None);
     }
@@ -819,9 +841,16 @@ pub async fn connect_usb(say: &mut impl FnMut(&str)) -> Result<Option<PhoneLink>
     let Ok(Ok(devs)) = tokio::time::timeout(Duration::from_secs(3), mux.get_devices()).await else {
         return Ok(None);
     };
-    let Some(dev) = devs.iter().find(|d| d.connection_type == Connection::Usb) else {
+    let mut matches = devs.iter().filter(|d| {
+        d.connection_type == Connection::Usb
+            && expected.is_none_or(|udid| d.udid.eq_ignore_ascii_case(udid))
+    });
+    let Some(dev) = matches.next() else {
         return Ok(None);
     };
+    if require_unique && matches.next().is_some() {
+        return Ok(None);
+    }
     say(crate::tr!(
         "iPhone trovato via USB, mi collego col cavo...",
         "iPhone found via USB, connecting over cable..."
@@ -1201,6 +1230,41 @@ fn write_last_addr(path: &Path, addr: SocketAddr) {
 /// Si collega al telefono: prima all'indirizzo indicato (se c'è), poi all'ultimo che ha
 /// funzionato, poi a quelli trovati via Bonjour (fino a 3 ricerche). Con più iPhone in rete
 /// vale quello che riconosce il nostro pairing.
+pub async fn connect_registered(
+    dir: &Path,
+    preferred: Option<SocketAddr>,
+) -> Result<(SocketAddr, PhoneLink), String> {
+    let pairing = dir.join(crate::PAIRING_FILE);
+    if !pairing.is_file() {
+        return Err("Registered profile has no remote pairing file.".into());
+    }
+    let pairing = pairing.to_string_lossy();
+    let cache = dir.join(LAST_ADDR_FILE);
+    let saved = read_saved_addresses(&dir.join(SAVED_ADDRS_FILE)).unwrap_or_default();
+    let mut tried = std::collections::HashSet::new();
+    let known = preferred.into_iter().chain(read_last_addr(&cache)).chain(saved);
+    with_timeout("Connecting to the registered iPhone", Duration::from_secs(35), async {
+        for (lookup, candidates) in [(false, known.collect::<Vec<_>>()), (true, Vec::new())] {
+            let candidates = if lookup { discover(Duration::from_secs(4)).await } else { candidates };
+            for addr in candidates {
+                if !tried.insert(addr) {
+                    continue;
+                }
+                if let Ok(Ok(link)) = tokio::time::timeout(
+                    Duration::from_secs(7), connect_wifi(addr, &pairing, true)
+                ).await {
+                    return Ok((addr, link));
+                }
+            }
+        }
+        Err("The registered iPhone did not accept its existing remote pairing.".into())
+    }).await
+}
+
+pub fn remember_registered_address(dir: &Path, addr: SocketAddr) {
+    write_last_addr(&dir.join(LAST_ADDR_FILE), addr);
+}
+
 pub async fn connect_auto_in(
     dir: &Path,
     preferred: Option<SocketAddr>,
@@ -1331,7 +1395,8 @@ pub async fn connect_auto_in(
 
 /// Crea il pairing remoto via USB senza sovrascrivere un pairing valido in caso di errore.
 pub async fn pair_usb(out: &str) -> Result<(), String> {
-    let _work = crate::altserver::phone_lock();
+    let dir = Path::new(out).parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let _work = crate::altserver_routes::lock(dir).await;
     pair_usb_for(out, "").await
 }
 
@@ -1346,28 +1411,29 @@ async fn pair_usb_for(out: &str, expected_udid: &str) -> Result<(), String> {
             .await
             .map_err(|_| "Timed out looking for USB devices.".to_string())?
             .map_err(dbg)?;
-        let dev = devs
-            .iter()
-            .find(|d| {
-                d.connection_type == Connection::Usb
-                    && (expected_udid.is_empty() || d.udid == expected_udid)
-            })
-            .ok_or(crate::tr!(
-                "nessun iPhone collegato via USB",
-                "no iPhone connected via USB"
-            ))?;
+        let mut matches = devs.iter().filter(|d| {
+            d.connection_type == Connection::Usb
+                && (expected_udid.is_empty() || d.udid == expected_udid)
+        });
+        let dev = matches.next().ok_or(crate::tr!(
+            "nessun iPhone collegato via USB",
+            "no iPhone connected via USB"
+        ))?;
+        if matches.next().is_some() {
+            return Err("Disconnect the other USB devices before pairing this iPhone.".into());
+        }
         let provider = dev.to_provider(addr, "altkeeper");
 
         let service = RemotePairingLockdownService::connect(&provider)
             .await
-            .map_err(|e| format!("Cannot start remote pairing. Unlock the iPhone, trust this computer, and try again: {e:?}"))?;
+            .map_err(|_| "Cannot start remote pairing. Unlock the iPhone, trust this computer, and try again.".to_string())?;
         let mut client = service.into_client(HOST_NAME).map_err(dbg)?;
         let mut pf = RpPairingFile::generate(HOST_NAME);
         // Su un canale USB già fidato non compare nessuna richiesta: il PIN non serve.
         client
             .connect(&mut pf, || async { "000000".to_string() })
             .await
-            .map_err(|e| format!("USB pairing failed. Unlock the iPhone and confirm that it trusts this computer: {e:?}"))?;
+            .map_err(|_| "USB pairing failed. Unlock the iPhone and confirm that it trusts this computer.".to_string())?;
         Ok::<_, String>(pf)
     })
     .await

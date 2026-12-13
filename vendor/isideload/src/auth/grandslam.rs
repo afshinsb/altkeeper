@@ -1,7 +1,6 @@
 use super::middleware::WasmProxyMiddleware;
 use plist::Dictionary;
 use plist_macro::plist_to_xml_string;
-use plist_macro::pretty_print_dictionary;
 #[cfg(not(feature = "wasm"))]
 use reqwest::Certificate;
 use reqwest::{
@@ -23,9 +22,7 @@ const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
 const URL_BAG_CLIENT_INFO: &str =
     "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 
-/// Con ALTKEEPER_DEBUG (o la vecchia ALTREFRESH_DEBUG) impostata, stampa su stderr come risponde Apple a ogni richiesta:
-/// stato, versione HTTP, intestazioni e, se è un errore, il corpo. Mai il corpo di una richiesta
-/// (ha la prova della password e i dati anisette) né quello di una risposta riuscita.
+/// Optional GrandSlam diagnostics report transport status and timing only.
 fn gs_debug() -> bool {
     std::env::var_os("ALTKEEPER_DEBUG").is_some() || std::env::var_os("ALTREFRESH_DEBUG").is_some()
 }
@@ -178,16 +175,7 @@ impl GrandSlam {
         let started = Instant::now();
         let request_xml = plist_to_xml_string(body);
         if debug_on {
-            let extra: Vec<String> = additional_headers
-                .iter()
-                .flat_map(|h| h.iter().map(|(k, v)| format!("{k}: {v:?}")))
-                .collect();
-            eprintln!(
-                "[gs #{n}] POST {url} body={} B client-info={:?} ua={:?} extra-headers={extra:?}",
-                request_xml.len(),
-                self.client_info.client_info,
-                self.client_info.user_agent
-            );
+            eprintln!("[gs #{n}] POST request");
         }
         let sent = self
             .post(url)?
@@ -199,10 +187,8 @@ impl GrandSlam {
             .body(request_xml)
             .send()
             .await;
-        if debug_on
-            && let Err(e) = &sent
-        {
-            eprintln!("[gs #{n}] send error after {:?}: {e:?}", started.elapsed());
+        if debug_on && sent.is_err() {
+            eprintln!("[gs #{n}] send error after {:?}", started.elapsed());
         }
         let result = sent.context("Failed to send grandslam request")?;
 
@@ -234,17 +220,9 @@ impl GrandSlam {
                 result.remote_addr(),
                 started.elapsed()
             );
-            for (k, v) in result.headers() {
-                eprintln!("[gs #{n}]   {k}: {v:?}");
-            }
         }
 
         if let Some(e) = result.error_for_status_ref().err() {
-            if debug_on {
-                let text = result.text().await.unwrap_or_default();
-                let head: String = text.chars().take(800).collect();
-                eprintln!("[gs #{n}] error body ({} B): {head}", text.len());
-            }
             Err::<(), _>(e).context("Received error response from grandslam")?;
             unreachable!("error_for_status_ref gave an error");
         }
@@ -254,26 +232,14 @@ impl GrandSlam {
             .context("Failed to read grandslam response as text")?;
 
         let dict: Dictionary = plist::from_bytes(resp.as_bytes())
-            .context("Failed to parse grandslam response plist")
-            .attach_with(|| resp.clone())?;
+            .context("Failed to parse grandslam response plist")?;
 
         let response_plist = dict
             .get("Response")
             .and_then(|v| v.as_dictionary())
             .cloned()
-            .ok_or_else(|| {
-                report!("grandslam response missing 'Response'")
-                    .attach(pretty_print_dictionary(&dict))
-            })?;
+            .ok_or_else(|| report!("grandslam response missing 'Response'"))?;
 
-        if debug_on {
-            // Solo "Status" (codice e messaggio d'errore di Apple): il resto ha token e chiavi.
-            eprintln!(
-                "[gs #{n}] ok, {} B, Status={:?}",
-                resp.len(),
-                response_plist.get("Status")
-            );
-        }
 
         Ok(response_plist)
     }

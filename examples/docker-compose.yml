@@ -13,7 +13,7 @@ services:
     network_mode: host
     working_dir: /data
     volumes:
-      - /srv/altkeeper:/data
+      - ${ALTKEEPER_DATA_DIR:-/srv/altkeeper}:/data
       # For the local Anisette engine, place the supplied libraries under this read-only mount:
       # - /srv/anisette-libraries:/data/anisette-libraries:ro
       # Optional: required for USB access and automatic pairing inside the container.

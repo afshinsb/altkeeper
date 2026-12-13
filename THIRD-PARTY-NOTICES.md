@@ -42,3 +42,6 @@ AltKeeper includes a copy of [`isideload`](https://github.com/nab138/isideload) 
 AltKeeper's local copy changes two behaviours: sign-in falls back to trusted-device 2FA when Apple
 rejects the SMS request with an empty HTTP 403, and, when sideloading AltStore itself, the original
 bundle ID is written to Info.plist as `ALTBundleIdentifier`.
+
+This fork also removes raw Anisette WebSocket payloads and Apple authentication response data
+from vendored diagnostics. The existing isideload license and attribution remain applicable.

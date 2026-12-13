@@ -25,6 +25,7 @@
 //! da fuori casa attraverso una VPN (iOS non manda Bonjour multicast nei tunnel, le query DNS sì).
 
 mod altserver;
+mod altserver_routes;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod anisette_server;
 mod apple;
@@ -63,9 +64,9 @@ fn save_password_confirmed(answer: &str) -> bool {
 }
 
 const USAGE: &str = "uso: altkeeper <phone|pair-usb|login|apps|renew|profile-remove|\
-                     profile-restore|serve [--anisette-bind ip:porta]|altserver|version> [opzioni]";
+                     profile-restore|serve [--anisette-bind ip:porta]|altserver|verify-altserver-devices|version> [opzioni]";
 const USAGE_EN: &str = "usage: altkeeper <phone|pair-usb|login|apps|renew|profile-remove|\
-                     profile-restore|serve [--anisette-bind ip:port]|altserver|version> [options]";
+                     profile-restore|serve [--anisette-bind ip:port]|altserver|verify-altserver-devices|version> [options]";
 
 /// Dove `profile-remove` tiene la copia dei profili tolti dal telefono.
 const SAVED_DIR: &str = "profili-salvati";
@@ -815,10 +816,16 @@ async fn run() -> Result<(), String> {
         .install_default()
         .ok();
     isideload::init().map_err(dbg)?;
-    // RUST_LOG=debug mostra i messaggi delle librerie. Attenzione: a livello debug
-    // idevice stampa anche le chiavi del pairing: non usarlo su log condivisi.
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    // Dependency traces can contain pairing payloads and Apple authentication data.
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    let diagnostics = tracing_subscriber::fmt::layer().with_filter(
+        tracing_subscriber::filter::filter_fn(|metadata| {
+            metadata.target() == "altkeeper" || metadata.target().starts_with("altkeeper::")
+        }),
+    );
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::from_default_env())
+        .with(diagnostics)
         .init();
 
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -857,6 +864,9 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
         "phone" => cmd_phone(phone_addr(opt("--phone"))?).await,
+        "verify-altserver-devices" => {
+            altserver_routes::verify(&std::env::current_dir().map_err(dbg)?).await
+        }
         "pair-usb" => {
             let out = args.first().cloned().unwrap_or_else(|| PAIRING_FILE.into());
             phone::pair_usb(&out).await?;
@@ -952,7 +962,6 @@ async fn run() -> Result<(), String> {
             let phone = phone_addr(opt("--phone"))?;
             web::check_options(bind, &pin)?;
             apple::anisette_choice(Path::new("."))?;
-            altserver::set_profile_dir(std::env::current_dir().map_err(dbg)?);
             if flag("--altserver") {
                 let port = altserver::start(altserver_port(opt("--altserver-port"))?, phone)?;
                 start_dnssd(&opt, port)?;
@@ -1032,7 +1041,6 @@ async fn run() -> Result<(), String> {
 
             let start = || -> Result<(), String> {
                 apple::anisette_choice(Path::new("."))?;
-                altserver::set_profile_dir(dir.clone());
                 let port = altserver::start(altserver_port(opt("--altserver-port"))?, phone)?;
                 start_dnssd(&opt, port)
             };
@@ -1099,7 +1107,6 @@ async fn run() -> Result<(), String> {
             }
             log::init(Path::new("."));
             apple::anisette_choice(Path::new("."))?;
-            altserver::set_profile_dir(std::env::current_dir().map_err(dbg)?);
             let port =
                 altserver::start(altserver_port(opt("--port"))?, phone_addr(opt("--phone"))?)?;
             start_dnssd(&opt, port)?;

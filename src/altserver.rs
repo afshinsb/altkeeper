@@ -21,9 +21,10 @@
 //! `Send`) e una richiesta alla volta.
 
 use std::net::{SocketAddr, TcpListener};
-use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -31,25 +32,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpStream;
 
-use crate::{apple, phone, profile, PAIRING_FILE};
-
-static PROFILE_DIR: std::sync::OnceLock<std::sync::RwLock<std::path::PathBuf>> =
-    std::sync::OnceLock::new();
-
-pub fn set_profile_dir(dir: std::path::PathBuf) {
-    *PROFILE_DIR
-        .get_or_init(|| std::sync::RwLock::new(std::path::PathBuf::from(".")))
-        .write()
-        .unwrap_or_else(|error| error.into_inner()) = dir;
-}
-
-fn profile_dir() -> std::path::PathBuf {
-    PROFILE_DIR
-        .get_or_init(|| std::sync::RwLock::new(std::path::PathBuf::from(".")))
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
-}
+use crate::{apple, phone, profile};
+use crate::altserver_routes::{self, Routes, Target, canonical_udid};
 
 const SERVICE_TYPE: &str = "_altserver._tcp.local.";
 const MAX_JSON: usize = 4 * 1024 * 1024;
@@ -68,24 +52,27 @@ const ERR_UNKNOWN_REQUEST: i32 = 11;
 const ERR_INVALID_ANISETTE: i32 = 13;
 const ERR_APP_DELETION_FAILED: i32 = 16;
 
-/// Una sola operazione alla volta sul telefono. Si prende SOLO mentre si usa il telefono:
-/// AltStore lascia aperta una connessione mentre ne apre un'altra, e un blocco tenuto per tutta
-/// la connessione fa scadere la seconda (e AltStore mostra "AltServer could not be found").
-static WORK: Mutex<()> = Mutex::new(());
-
-pub(crate) fn phone_lock() -> std::sync::MutexGuard<'static, ()> {
-    WORK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-pub(crate) fn try_phone_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
-    WORK.try_lock().ok()
-}
 /// Nome completo del servizio annunciato, per toglierlo alla chiusura.
 static SERVICE_FULLNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[derive(Clone)]
 struct Ctx {
     phone: Option<SocketAddr>,
+    root: PathBuf,
+    #[cfg(test)]
+    installs: Option<Arc<InstallProbe>>,
+}
+
+#[cfg(test)]
+struct InstallProbe {
+    started: tokio::sync::mpsc::UnboundedSender<(String, PathBuf)>,
+    finish: tokio::sync::Semaphore,
+}
+
+impl Target {
+    fn log(&self, message: &str) {
+        crate::log::device_line(&self.dir, &format!("[altserver] {message}"));
+    }
 }
 
 fn log(msg: &str) {
@@ -99,6 +86,8 @@ fn log(msg: &str) {
 /// Si mette in ascolto sulla porta indicata (0 = una a caso), annuncia il servizio e torna:
 /// le connessioni le gestiscono thread propri. Restituisce la porta.
 pub fn start(port: u16, phone: Option<SocketAddr>) -> Result<u16, String> {
+    let root = std::env::current_dir().map_err(phone::dbg)?;
+    let ctx = Ctx { phone, root, #[cfg(test)] installs: None };
     phone::start_auto_pair_monitor();
     let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| {
         crate::tr!(
@@ -108,6 +97,8 @@ pub fn start(port: u16, phone: Option<SocketAddr>) -> Result<u16, String> {
     })?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let id = server_id()?;
+    crate::devices::load(&ctx.root)?;
+    altserver_routes::start_discovery(ctx.root.clone(), phone)?;
     register_bonjour(port, &id)?;
     log(&crate::tr!(
         format!("in ascolto sulla porta {port}, serverID {}...", &id[..8]),
@@ -117,7 +108,7 @@ pub fn start(port: u16, phone: Option<SocketAddr>) -> Result<u16, String> {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
-            let ctx = Ctx { phone };
+            let ctx = ctx.clone();
             let _ = std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
@@ -148,7 +139,7 @@ pub fn start(port: u16, phone: Option<SocketAddr>) -> Result<u16, String> {
 
 /// Identificativo stabile del server (32 caratteri esadecimali casuali), in `state/altserver-id`.
 fn server_id() -> Result<String, String> {
-    let path = Path::new("state").join("altserver-id");
+    let path = std::path::Path::new("state").join("altserver-id");
     if let Ok(s) = std::fs::read_to_string(&path) {
         let s = s.trim().to_string();
         if s.len() >= 8 {
@@ -313,13 +304,36 @@ fn error(code: i32) -> Value {
 // Una connessione
 // ---------------------------------------------------------------------------------------------
 
+fn device_request(identifier: &str) -> bool {
+    matches!(
+        identifier,
+        "InstallProvisioningProfilesRequest"
+            | "RemoveProvisioningProfilesRequest"
+            | "RemoveAppRequest"
+            | "EnableUnsignedCodeExecutionRequest"
+            | "PrepareAppRequest"
+    )
+}
+
+fn route_request(
+    root: &std::path::Path,
+    bound: &mut Option<Target>,
+    req: &Value,
+) -> Result<Target, i32> {
+    let udid = req["udid"].as_str().and_then(canonical_udid).ok_or(ERR_INVALID_REQUEST)?;
+    if let Some(target) = bound {
+        return (target.udid == udid).then(|| target.clone()).ok_or(ERR_INVALID_REQUEST);
+    }
+    let routes = Routes::load(root).map_err(|_| ERR_DEVICE_NOT_FOUND)?;
+    let target = routes.lookup(&udid).cloned().ok_or(ERR_DEVICE_NOT_FOUND)?;
+    *bound = Some(target.clone());
+    Ok(target)
+}
+
 async fn handle_connection(stream: TcpStream, ctx: Ctx, peer: &str) {
     let (mut rd, wr) = stream.into_split();
     let wr = Rc::new(tokio::sync::Mutex::new(wr));
-    log(&crate::tr!(
-        format!("{peer}: connesso"),
-        format!("{peer}: connected")
-    ));
+    let mut bound = None;
 
     loop {
         let frame = match read_frame(&mut rd).await {
@@ -337,44 +351,53 @@ async fn handle_connection(stream: TcpStream, ctx: Ctx, peer: &str) {
                 break;
             }
         };
-        let id = req["identifier"].as_str().unwrap_or("").to_string();
-        log(&format!("{peer}: {id}"));
-
-        let reply = match id.as_str() {
-            // Box::pin: questi futuri sono grandi (soprattutto in debug) e altrimenti finirebbero
-            // tutti inline nello stato di `handle_connection`, sullo stack del thread.
-            "AnisetteDataRequest" => Box::pin(anisette()).await,
-            "InstallProvisioningProfilesRequest" => Box::pin(install_profiles(&ctx, &req)).await,
-            "RemoveProvisioningProfilesRequest" => Box::pin(remove_profiles(&ctx, &req)).await,
-            "RemoveAppRequest" => Box::pin(remove_app(&ctx, &req)).await,
-            "EnableUnsignedCodeExecutionRequest" => {
-                Box::pin(enable_unsigned_code_execution(&ctx, &req)).await
-            }
-            "PrepareAppRequest" => {
-                match Box::pin(receive_and_install(&mut rd, &wr, &ctx, &req)).await {
-                    Ok(()) => progress(1.0),
-                    Err(code) => error(code),
+        let id = req["identifier"].as_str().unwrap_or("");
+        let target = if device_request(id) {
+            match route_request(&ctx.root, &mut bound, &req) {
+                Ok(target) => Some(target),
+                Err(code) => {
+                    log(&format!("{peer}: rejected device routing ({code})"));
+                    let _ = send(&wr, &error(code)).await;
+                    break;
                 }
             }
-            _ => error(ERR_UNKNOWN_REQUEST),
+        } else {
+            None
         };
-        let what = match reply["errorCode"].as_i64() {
-            Some(code) => crate::tr!(format!("errore {code}"), format!("error {code}")),
-            None => reply["identifier"].as_str().unwrap_or("?").to_string(),
+
+        let reply = if let Some(target) = target {
+            target.log(id);
+            // Keep large device futures off the connection thread's stack.
+            let reply = match id {
+                "InstallProvisioningProfilesRequest" => Box::pin(install_profiles(&ctx, &target, &req)).await,
+                "RemoveProvisioningProfilesRequest" => Box::pin(remove_profiles(&ctx, &target, &req)).await,
+                "RemoveAppRequest" => Box::pin(remove_app(&ctx, &target, &req)).await,
+                "EnableUnsignedCodeExecutionRequest" => Box::pin(enable_unsigned_code_execution(&ctx, &target, &req)).await,
+                "PrepareAppRequest" => {
+                    match Box::pin(receive_and_install(&mut rd, &wr, &ctx, &target, &req)).await {
+                        Ok(()) => progress(1.0),
+                        Err(code) => error(code),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let outcome = reply["errorCode"].as_i64().map_or_else(
+                || reply["identifier"].as_str().unwrap_or("?").to_owned(),
+                |code| format!("error {code}"),
+            );
+            target.log(&format!("{id}: {outcome}"));
+            log(&format!("profile {}: {id} -> {outcome}", target.id));
+            reply
+        } else if id == "AnisetteDataRequest" {
+            Box::pin(anisette(&ctx)).await
+        } else {
+            error(ERR_UNKNOWN_REQUEST)
         };
-        if let Err(e) = send(&wr, &reply).await {
-            log(&crate::tr!(
-                format!("{peer}: risposta ({what}) non consegnata: {e}"),
-                format!("{peer}: response ({what}) could not be delivered: {e}")
-            ));
+        let incomplete_upload = id == "PrepareAppRequest" && reply["errorCode"].is_number();
+        if send(&wr, &reply).await.is_err() || incomplete_upload {
             break;
         }
-        log(&format!("{peer}: -> {what}"));
     }
-    log(&crate::tr!(
-        format!("{peer}: chiuso"),
-        format!("{peer}: disconnected")
-    ));
 }
 
 fn requested_jit_pid(req: &Value) -> Result<Option<u32>, String> {
@@ -396,49 +419,21 @@ fn requested_jit_pid(req: &Value) -> Result<Option<u32>, String> {
     Err("JIT request must contain a process ID or process name.".into())
 }
 
-async fn enable_unsigned_code_execution(ctx: &Ctx, req: &Value) -> Value {
-    let Some(udid) = req
-        .get("udid")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return error(ERR_INVALID_REQUEST);
-    };
+async fn enable_unsigned_code_execution(ctx: &Ctx, target: &Target, req: &Value) -> Value {
     let process_id = match requested_jit_pid(req) {
         Ok(pid) => pid,
         Err(message) => {
-            log(&message);
+            target.log(&message);
             return error(ERR_INVALID_REQUEST);
         }
     };
     let process_name = req.get("processName").and_then(Value::as_str);
 
-    let _work = phone_lock();
-    let mut link = match phone_link(ctx).await {
+    let _work = altserver_routes::lock(&target.dir).await;
+    let mut link = match phone_link(ctx, target).await {
         Ok(link) => link,
         Err(code) => return error(code),
     };
-    let identity = match phone::with_timeout(
-        "Reading the iPhone identity for JIT",
-        Duration::from_secs(15),
-        link.device_identity(),
-    )
-    .await
-    {
-        Ok(identity) => identity,
-        Err(message) => {
-            log(&format!("JIT failed: {message}"));
-            return error(ERR_DEVICE_NOT_FOUND);
-        }
-    };
-    if identity.1 != udid {
-        log(&format!(
-            "JIT request was for device {udid}, but connected device is {}",
-            identity.1
-        ));
-        return error(ERR_DEVICE_NOT_FOUND);
-    }
-
     let pid = match process_id {
         Some(pid) => pid,
         None => {
@@ -450,15 +445,15 @@ async fn enable_unsigned_code_execution(ctx: &Ctx, req: &Value) -> Value {
             .await
             {
                 Ok(processes) => processes,
-                Err(message) => {
-                    log(&format!("JIT failed: {message}"));
+                Err(_) => {
+                    target.log("JIT failed while listing running apps.");
                     return error(ERR_UNSUPPORTED_IOS);
                 }
             };
             match phone::resolve_running_app_name(&processes, process_name.unwrap_or_default()) {
                 Some(pid) => pid,
                 None => {
-                    log(&format!(
+                    target.log(&format!(
                         "JIT failed: process {:?} is not running or is ambiguous",
                         process_name.unwrap_or_default()
                     ));
@@ -476,11 +471,11 @@ async fn enable_unsigned_code_execution(ctx: &Ctx, req: &Value) -> Value {
     .await
     {
         Ok(()) => {
-            log(&format!("enabled JIT for process {pid}"));
+            target.log(&format!("enabled JIT for process {pid}"));
             simple("EnableUnsignedCodeExecutionResponse")
         }
-        Err(message) => {
-            log(&format!("JIT failed for process {pid}: {message}"));
+        Err(_) => {
+            target.log("JIT operation failed.");
             error(ERR_UNSUPPORTED_IOS)
         }
     }
@@ -491,31 +486,14 @@ async fn send(wr: &Rc<tokio::sync::Mutex<OwnedWriteHalf>>, v: &Value) -> Result<
     write_frame(&mut *g, v).await
 }
 
-async fn phone_link(ctx: &Ctx) -> Result<phone::PhoneLink, i32> {
-    let dir = profile_dir();
-    match Box::pin(phone::connect_auto_in(
-        &dir,
-        ctx.phone,
-        PAIRING_FILE,
-        |_: &str| {},
-    ))
-    .await
-    {
-        Ok((addr, link)) => {
-            log(&crate::tr!(
-                format!("telefono a {addr}"),
-                format!("phone at {addr}")
-            ));
-            Ok(link)
-        }
-        Err(e) => {
-            log(&crate::tr!(
-                format!("telefono non raggiungibile: {e}"),
-                format!("phone is unreachable: {e}")
-            ));
-            Err(ERR_DEVICE_NOT_FOUND)
-        }
-    }
+async fn phone_link(ctx: &Ctx, target: &Target) -> Result<phone::PhoneLink, i32> {
+    let preferred = if target.id == "default" { ctx.phone } else { None };
+    let (_, link) = altserver_routes::connect_target(target, preferred).await.map_err(|_| {
+        target.log("Cannot establish a verified connection to the registered iPhone.");
+        ERR_DEVICE_NOT_FOUND
+    })?;
+    target.log("Verified registered iPhone.");
+    Ok(link)
 }
 
 /// Gli ultimi dati anisette: AltStore li chiede a ogni operazione, e generarli richiede
@@ -528,15 +506,12 @@ pub async fn clear_anisette_cache() {
     *ANISETTE_CACHE.lock().await = None;
 }
 
-async fn anisette() -> Value {
-    let dir = profile_dir();
-    let choice = match apple::anisette_choice(&dir) {
+async fn anisette(ctx: &Ctx) -> Value {
+    let dir = &ctx.root;
+    let choice = match apple::anisette_choice(dir) {
         Ok(choice) => choice,
-        Err(e) => {
-            log(&crate::tr!(
-                format!("server anisette non valido: {e}"),
-                format!("invalid anisette server: {e}")
-            ));
+        Err(_) => {
+            log("Anisette request failed.");
             return error(ERR_INVALID_ANISETTE);
         }
     };
@@ -548,7 +523,7 @@ async fn anisette() -> Value {
         }
     }
     let started = std::time::Instant::now();
-    match apple::anisette_for_altstore(&dir).await {
+    match apple::anisette_for_altstore(dir).await {
         Ok(v) => {
             log(&crate::tr!(
                 format!(
@@ -563,11 +538,8 @@ async fn anisette() -> Value {
             *cache = Some((std::time::Instant::now(), cache_key, v.clone()));
             json!({ "version": 1, "identifier": "AnisetteDataResponse", "anisetteData": v })
         }
-        Err(e) => {
-            log(&crate::tr!(
-                format!("dati anisette non disponibili: {e}"),
-                format!("anisette data unavailable: {e}")
-            ));
+        Err(_) => {
+            log("Anisette request failed.");
             error(ERR_INVALID_ANISETTE)
         }
     }
@@ -582,35 +554,32 @@ fn decode_profiles(req: &Value) -> Option<Vec<Vec<u8>>> {
         .collect()
 }
 
-async fn install_profiles(ctx: &Ctx, req: &Value) -> Value {
+async fn install_profiles(ctx: &Ctx, target: &Target, req: &Value) -> Value {
     let Some(blobs) = decode_profiles(req) else {
         return error(ERR_INVALID_REQUEST);
     };
     if !blobs.is_empty() {
-        let _work = phone_lock();
-        let mut link = match phone_link(ctx).await {
+        let _work = altserver_routes::lock(&target.dir).await;
+        #[cfg(test)]
+        if let Some(probe) = &ctx.installs {
+            probe.started.send((target.id.clone(), target.dir.clone())).unwrap();
+            probe.finish.acquire().await.unwrap().forget();
+            return simple("InstallProvisioningProfilesResponse");
+        }
+        let mut link = match phone_link(ctx, target).await {
             Ok(l) => l,
             Err(code) => return error(code),
         };
         for blob in blobs {
-            let name = profile::parse(&blob)
-                .map(|p| p.bundle_id.unwrap_or(p.name))
-                .unwrap_or_else(|| "?".into());
-            if let Err(e) = link.install_profile(blob).await {
-                log(&crate::tr!(
-                    format!("profilo {name} non installato: {e:?}"),
-                    format!("profile {name} failed to install: {e:?}")
-                ));
+            if link.install_profile(blob).await.is_err() {
+                target.log("Provisioning profile installation failed.");
                 return error(ERR_INSTALLATION_FAILED);
             }
-            log(&crate::tr!(
-                format!("profilo installato: {name}"),
-                format!("profile installed: {name}")
-            ));
+            target.log("Provisioning profile installed.");
         }
     }
     if let Some(active) = req["activeProfiles"].as_array() {
-        log(&crate::tr!(
+        target.log(&crate::tr!(
             format!(
                 "activeProfiles ({} bundle) ricevuto: non tolgo profili dal telefono",
                 active.len()
@@ -624,7 +593,7 @@ async fn install_profiles(ctx: &Ctx, req: &Value) -> Value {
     simple("InstallProvisioningProfilesResponse")
 }
 
-async fn remove_profiles(ctx: &Ctx, req: &Value) -> Value {
+async fn remove_profiles(ctx: &Ctx, target: &Target, req: &Value) -> Value {
     let wanted: Vec<String> = req["bundleIdentifiers"]
         .as_array()
         .map(|a| {
@@ -634,18 +603,15 @@ async fn remove_profiles(ctx: &Ctx, req: &Value) -> Value {
         })
         .unwrap_or_default();
     if !wanted.is_empty() {
-        let _work = phone_lock();
-        let mut link = match phone_link(ctx).await {
+        let _work = altserver_routes::lock(&target.dir).await;
+        let mut link = match phone_link(ctx, target).await {
             Ok(l) => l,
             Err(code) => return error(code),
         };
         let raw = match link.profiles().await {
             Ok(r) => r,
-            Err(e) => {
-                log(&crate::tr!(
-                    format!("non riesco a leggere i profili: {e:?}"),
-                    format!("cannot read profiles: {e:?}")
-                ));
+            Err(_) => {
+                target.log("Cannot read provisioning profiles.");
                 return error(ERR_INSTALLATION_FAILED);
             }
         };
@@ -656,14 +622,8 @@ async fn remove_profiles(ctx: &Ctx, req: &Value) -> Value {
                 .is_some_and(|b| wanted.contains(&b.to_lowercase()));
             if matches {
                 match link.remove_profile(&p.uuid).await {
-                    Ok(()) => log(&crate::tr!(
-                        format!("profilo tolto: {}", p.bundle_id.unwrap_or_default()),
-                        format!("profile removed: {}", p.bundle_id.unwrap_or_default())
-                    )),
-                    Err(e) => log(&crate::tr!(
-                        format!("profilo {} non tolto: {e:?}", p.uuid),
-                        format!("profile {} not removed: {e:?}", p.uuid)
-                    )),
+                    Ok(()) => target.log("Provisioning profile removed."),
+                    Err(_) => target.log("Provisioning profile removal failed."),
                 }
             }
         }
@@ -671,29 +631,22 @@ async fn remove_profiles(ctx: &Ctx, req: &Value) -> Value {
     simple("RemoveProvisioningProfilesResponse")
 }
 
-async fn remove_app(ctx: &Ctx, req: &Value) -> Value {
+async fn remove_app(ctx: &Ctx, target: &Target, req: &Value) -> Value {
     let Some(bundle) = req["bundleIdentifier"].as_str().filter(|b| !b.is_empty()) else {
         return error(ERR_INVALID_REQUEST);
     };
-    let _work = phone_lock();
-    let mut link = match phone_link(ctx).await {
+    let _work = altserver_routes::lock(&target.dir).await;
+    let mut link = match phone_link(ctx, target).await {
         Ok(l) => l,
         Err(code) => return error(code),
     };
-    let result = link.uninstall_app(bundle).await;
-    match result {
+    match link.uninstall_app(bundle).await {
         Ok(()) => {
-            log(&crate::tr!(
-                format!("app disinstallata: {bundle}"),
-                format!("app uninstalled: {bundle}")
-            ));
+            target.log("App uninstalled.");
             simple("RemoveAppResponse")
         }
-        Err(e) => {
-            log(&crate::tr!(
-                format!("app {bundle} non disinstallata: {e}"),
-                format!("app {bundle} could not be uninstalled: {e}")
-            ));
+        Err(_) => {
+            target.log("App uninstall failed.");
             error(ERR_APP_DELETION_FAILED)
         }
     }
@@ -705,17 +658,18 @@ async fn receive_and_install(
     rd: &mut tokio::net::tcp::OwnedReadHalf,
     wr: &Rc<tokio::sync::Mutex<OwnedWriteHalf>>,
     ctx: &Ctx,
+    target: &Target,
     req: &Value,
 ) -> Result<(), i32> {
     let size = req["contentSize"].as_u64().unwrap_or(0);
     if size == 0 || size > MAX_IPA {
-        log(&crate::tr!(
+        target.log(&crate::tr!(
             format!("dimensione dell'app non valida: {size}"),
             format!("invalid app size: {size}")
         ));
         return Err(ERR_INVALID_REQUEST);
     }
-    log(&crate::tr!(
+    target.log(&crate::tr!(
         format!("attendo l'app da AltStore: {size} byte"),
         format!("waiting for app from AltStore: {size} bytes")
     ));
@@ -726,7 +680,7 @@ async fn receive_and_install(
     while got < ipa.len() {
         match tokio::time::timeout_at(deadline, rd.read(&mut ipa[got..])).await {
             Ok(Ok(0)) => {
-                log(&crate::tr!(
+                target.log(&crate::tr!(
                     format!("AltStore ha chiuso la connessione dopo {got} di {size} byte"),
                     format!("AltStore disconnected after {got} of {size} bytes")
                 ));
@@ -735,7 +689,7 @@ async fn receive_and_install(
             Ok(Ok(n)) => {
                 got += n;
                 if last_log.elapsed() >= Duration::from_secs(5) {
-                    log(&crate::tr!(
+                    target.log(&crate::tr!(
                         format!("app in arrivo: {got} di {size} byte"),
                         format!("receiving app: {got} of {size} bytes")
                     ));
@@ -743,14 +697,14 @@ async fn receive_and_install(
                 }
             }
             Ok(Err(e)) => {
-                log(&crate::tr!(
+                target.log(&crate::tr!(
                     format!("errore leggendo l'app dopo {got} di {size} byte: {e}"),
                     format!("error receiving app after {got} of {size} bytes: {e}")
                 ));
                 return Err(ERR_INVALID_REQUEST);
             }
             Err(_) => {
-                log(&crate::tr!(
+                target.log(&crate::tr!(
                     format!("app non ricevuta per intero: {got} di {size} byte"),
                     format!("app not fully received: {got} of {size} bytes")
                 ));
@@ -758,7 +712,7 @@ async fn receive_and_install(
             }
         }
     }
-    log(&crate::tr!(
+    target.log(&crate::tr!(
         format!("app ricevuta: {} MB", size / 1_048_576),
         format!("app received: {} MB", size / 1_048_576)
     ));
@@ -771,8 +725,13 @@ async fn receive_and_install(
     if next["identifier"] != "BeginInstallationRequest" {
         return Err(ERR_UNKNOWN_REQUEST);
     }
+    if let Some(udid) = next.get("udid") {
+        if udid.as_str().and_then(canonical_udid).as_deref() != Some(target.udid.as_str()) {
+            return Err(ERR_INVALID_REQUEST);
+        }
+    }
     if let Some(active) = next["activeProfiles"].as_array() {
-        log(&crate::tr!(
+        target.log(&crate::tr!(
             format!(
                 "activeProfiles ({} bundle) ricevuto: non tolgo profili dal telefono",
                 active.len()
@@ -785,15 +744,15 @@ async fn receive_and_install(
     }
     // Un IPA è uno zip.
     if !ipa.starts_with(b"PK") {
-        log(crate::tr!(
+        target.log(crate::tr!(
             "il file ricevuto non è un IPA",
             "received file is not an IPA"
         ));
         return Err(ERR_INVALID_APP);
     }
 
-    let _work = phone_lock();
-    let mut link = phone_link(ctx).await?;
+    let _work = altserver_routes::lock(&target.dir).await;
+    let mut link = phone_link(ctx, target).await?;
     let for_cb = wr.clone();
 
     let callback = move |(pct, ()): (u64, ())| {
@@ -806,14 +765,11 @@ async fn receive_and_install(
     };
     Box::pin(link.install_ipa_bytes_with_callback(ipa, callback))
         .await
-        .map_err(|e| {
-            log(&crate::tr!(
-                format!("installazione non riuscita: {e}"),
-                format!("installation failed: {e}")
-            ));
+        .map_err(|_| {
+            target.log("App installation failed.");
             ERR_INSTALLATION_FAILED
         })?;
-    log(crate::tr!("app installata", "app installed"));
+    target.log(crate::tr!("app installata", "app installed"));
     Ok(())
 }
 
@@ -825,6 +781,124 @@ async fn receive_and_install(
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    use crate::altserver_routes::tests::{FIRST, SECOND, fixture};
+
+    fn test_ctx(root: &std::path::Path) -> Ctx {
+        fixture(root);
+        Ctx { phone: None, root: root.to_path_buf(), installs: None }
+    }
+
+    async fn client_install(addr: SocketAddr, udid: &str) -> Value {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&frame(json!({
+            "version": 1, "identifier": "InstallProvisioningProfilesRequest",
+            "udid": udid, "provisioningProfiles": ["YQ=="]
+        }))).await.unwrap();
+        serde_json::from_slice(&read_frame(&mut stream).await.unwrap().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn separate_phone_requests_run_concurrently_and_same_phone_waits() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(root.path());
+        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let probe = Arc::new(InstallProbe {
+            started: started_tx,
+            finish: tokio::sync::Semaphore::new(0),
+        });
+        ctx.installs = Some(probe.clone());
+        let routes = Routes::load(root.path()).unwrap();
+        let first_dir = routes.lookup(FIRST).unwrap().dir.clone();
+        let second_dir = routes.lookup(SECOND).unwrap().dir.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::task::LocalSet::new().run_until(async {
+            let server = tokio::task::spawn_local(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    tokio::task::spawn_local(handle_connection(stream, ctx.clone(), "test"));
+                }
+            });
+            let a = tokio::task::spawn_local(client_install(addr, FIRST));
+            let timeout = Duration::from_secs(2);
+            assert_eq!(tokio::time::timeout(timeout, started.recv()).await.unwrap().unwrap().1, first_dir);
+            let duplicate = tokio::task::spawn_local(client_install(addr, FIRST));
+            let b = tokio::task::spawn_local(client_install(addr, SECOND));
+            assert_eq!(tokio::time::timeout(timeout, started.recv()).await.unwrap().unwrap().1, second_dir);
+            assert!(started.try_recv().is_err());
+            probe.finish.add_permits(2);
+            for reply in [a.await.unwrap(), b.await.unwrap()] {
+                assert_eq!(reply["identifier"], "InstallProvisioningProfilesResponse");
+            }
+            assert_eq!(tokio::time::timeout(timeout, started.recv()).await.unwrap().unwrap().1, first_dir);
+            probe.finish.add_permits(1);
+            assert_eq!(duplicate.await.unwrap()["identifier"], "InstallProvisioningProfilesResponse");
+            server.abort();
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn missing_unknown_and_cross_device_requests_are_rejected() {
+        let requests = [
+            json!({"identifier":"InstallProvisioningProfilesRequest","provisioningProfiles":["YQ=="]}),
+            json!({"identifier":"RemoveProvisioningProfilesRequest","udid":"cccccccc-0123456789abcdef"}),
+            json!({"identifier":"RemoveAppRequest","udid":"cccccccc-0123456789abcdef"}),
+            json!({"identifier":"EnableUnsignedCodeExecutionRequest","udid":"cccccccc-0123456789abcdef"}),
+            json!({"identifier":"PrepareAppRequest","udid":"cccccccc-0123456789abcdef","contentSize":2}),
+        ];
+        for (index, request) in requests.into_iter().enumerate() {
+            let result = dialogo(vec![frame(request)], 1).await;
+            assert_eq!(result[0]["errorCode"], if index == 0 { ERR_INVALID_REQUEST } else { ERR_DEVICE_NOT_FOUND });
+        }
+        let result = dialogo(vec![
+            frame(json!({"identifier":"InstallProvisioningProfilesRequest","udid":FIRST,"provisioningProfiles":[]})),
+            frame(json!({"identifier":"RemoveAppRequest","udid":SECOND,"bundleIdentifier":"com.example.app"})),
+        ], 2).await;
+        assert_eq!(result[0]["identifier"], "InstallProvisioningProfilesResponse");
+        assert_eq!(result[1]["errorCode"], ERR_INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn existing_single_device_refresh_works_without_dashboard_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let profiles = crate::devices::load(path).unwrap();
+        let registry = path.join("state/altserver-devices.json");
+        std::fs::write(&registry, serde_json::to_vec(&json!([
+            {"profile_id":"default","udid":FIRST}
+        ])).unwrap()).unwrap();
+        assert_eq!(crate::devices::active_id(path, &profiles).unwrap(), "default");
+        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let probe = Arc::new(InstallProbe {
+            started: started_tx, finish: tokio::sync::Semaphore::new(1),
+        });
+        let ctx = Ctx { phone: None, root: path.to_path_buf(), installs: Some(probe) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(stream, ctx, "test").await;
+        };
+        let ((), result) = tokio::join!(server, client_install(addr, FIRST));
+        assert_eq!(result["identifier"], "InstallProvisioningProfilesResponse");
+        assert_eq!(started.try_recv().unwrap().1, path);
+        let log = std::fs::read_to_string(path.join("altserver-device.log")).unwrap();
+        assert!(log.contains("InstallProvisioningProfilesResponse"));
+        assert!(!log.contains(FIRST));
+        assert!(!log.contains("YQ=="));
+    }
+
+    #[tokio::test]
+    async fn begin_installation_cannot_change_the_prepare_target() {
+        let responses = dialogo(vec![
+            frame(json!({"identifier":"PrepareAppRequest","udid":FIRST,"contentSize":2})),
+            b"PK".to_vec(),
+            frame(json!({"identifier":"BeginInstallationRequest","udid":SECOND})),
+        ], 1).await;
+        assert_eq!(responses[0]["errorCode"], ERR_INVALID_REQUEST);
+    }
+
 
     #[test]
     fn valida_target_jit() {
@@ -913,9 +987,10 @@ mod tests {
     async fn dialogo(frames: Vec<Vec<u8>>, risposte: usize) -> Vec<Value> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let root = tempfile::tempdir().unwrap();
         let server = async {
             let (s, _) = listener.accept().await.unwrap();
-            handle_connection(s, Ctx { phone: None }, "test").await;
+            handle_connection(s, test_ctx(root.path()), "test").await;
         };
         let client = async {
             let mut s = TcpStream::connect(addr).await.unwrap();
@@ -948,19 +1023,19 @@ mod tests {
                 frame(json!({"version": 1, "identifier": "QualcosaDiNuovo"})),
                 frame(
                     json!({"version": 1, "identifier": "EnableUnsignedCodeExecutionRequest",
-                             "udid": "x", "processID": 0}),
+                             "udid": FIRST, "processID": 0}),
                 ),
                 frame(
                     json!({"version": 1, "identifier": "InstallProvisioningProfilesRequest",
-                             "udid": "x", "provisioningProfiles": []}),
+                             "udid": FIRST, "provisioningProfiles": []}),
                 ),
                 frame(
                     json!({"version": 1, "identifier": "RemoveProvisioningProfilesRequest",
-                             "udid": "x", "bundleIdentifiers": []}),
+                             "udid": FIRST, "bundleIdentifiers": []}),
                 ),
                 frame(
                     json!({"version": 1, "identifier": "InstallProvisioningProfilesRequest",
-                             "udid": "x", "provisioningProfiles": ["a$b"]}),
+                             "udid": FIRST, "provisioningProfiles": ["a$b"]}),
                 ),
             ],
             5,
@@ -978,7 +1053,7 @@ mod tests {
     async fn installazione_rifiuta_dimensioni_e_file_non_validi() {
         // dimensione zero
         let out = dialogo(
-            vec![frame(json!({"version": 1, "identifier": "PrepareAppRequest", "udid": "x", "contentSize": 0}))],
+            vec![frame(json!({"version": 1, "identifier": "PrepareAppRequest", "udid": FIRST, "contentSize": 0}))],
             1,
         )
         .await;
@@ -986,7 +1061,7 @@ mod tests {
 
         // 4 byte che non sono uno zip, poi BeginInstallationRequest
         let mut frames = vec![frame(
-            json!({"version": 1, "identifier": "PrepareAppRequest", "udid": "x", "contentSize": 4}),
+            json!({"version": 1, "identifier": "PrepareAppRequest", "udid": FIRST, "contentSize": 4}),
         )];
         frames.push(b"abcd".to_vec());
         frames.push(frame(json!({"version": 3, "identifier": "BeginInstallationRequest", "bundleIdentifier": "a.b"})));
@@ -995,7 +1070,7 @@ mod tests {
 
         // dopo l'IPA arriva la cosa sbagliata
         let mut frames = vec![frame(
-            json!({"version": 1, "identifier": "PrepareAppRequest", "udid": "x", "contentSize": 2}),
+            json!({"version": 1, "identifier": "PrepareAppRequest", "udid": FIRST, "contentSize": 2}),
         )];
         frames.push(b"PK".to_vec());
         frames.push(frame(
@@ -1014,12 +1089,12 @@ mod tests {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 // Il server serve ogni connessione per conto suo, come nel programma vero.
+                let root = tempfile::tempdir().unwrap();
+                let ctx = test_ctx(root.path());
                 let server = tokio::task::spawn_local(async move {
                     loop {
                         let (s, _) = listener.accept().await.unwrap();
-                        tokio::task::spawn_local(async move {
-                            handle_connection(s, Ctx { phone: None }, "t").await;
-                        });
+                        tokio::task::spawn_local(handle_connection(s, ctx.clone(), "t"));
                     }
                 });
 

@@ -26,3 +26,27 @@ renew.log
 altkeeper.log
 altkeeper.log.1
 altkeeper.new.exe
+
+# Runtime data and local artifacts
+**/state/
+**/devices/
+**/anisette-provisioning/
+altserver-devices.json
+altserver-device.log*
+*.log
+*.log.*
+.env.*
+!.env.example
+*.mobileconfig
+*.provisionprofile
+*.pfx
+*.cer
+*.crt
+*.der
+*.ipa
+*.tar
+*.tar.gz
+*.bak
+*.backup
+cookies.txt
+credentials.json

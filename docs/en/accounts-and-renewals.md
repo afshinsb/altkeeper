@@ -79,8 +79,9 @@ iPhone. Select a profile before pairing its phone or signing in to its Apple ID.
 its own account, pairing, saved phone addresses, settings, schedule, logs, and profile backups.
 The default profile keeps existing data; added profiles are stored under `devices/`.
 
-AltServer remains a single network service and uses the currently selected device profile. Do not
-run multiple copies of AltKeeper to serve several profiles concurrently.
+AltServer remains a single network service and routes refresh requests by the registered device UDID.
+The selected profile controls dashboard operations. See the [multi-device guide](../multi-device.md)
+for pairing, automatic enrollment, and recovery.
 
 ## Remove and restore profiles
 

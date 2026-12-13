@@ -1,40 +1,47 @@
-# AltKeeper
+# AltKeeper Multi-Device
 
-AltKeeper keeps apps installed on an iPhone available by renewing their provisioning profiles.
-It can also act as an AltServer for AltStore Classic, so apps can be refreshed or installed over
-Wi-Fi. It runs on a home server, a Mac, or Windows.
+**One AltServer. Multiple iPhones. Zero manual switching.**
 
-> **Experimental software.** AltKeeper uses private Apple APIs and protocols that may change
-> without notice. JIT activation and some installation flows have not been verified end to end on
-> physical devices. Use it with your own devices and Apple ID; it is not affiliated with Apple or
-> AltStore.
+Run one AltStore Classic server for multiple paired iPhones. Add and pair each phone once, then open AltStore on either phone and tap **Refresh All**.
 
-## Choose a guide
+## What this fork adds
 
-| I want to… | Guide |
-| --- | --- |
-| Set up AltKeeper and pair my iPhone | [Quick start](docs/en/quick-start.md) |
-| Choose Docker, Windows, or macOS deployment | [Deployment](docs/en/deployment.md) |
-| Host my own Anisette V3 server | [Local Anisette server](docs/en/anisette-server.md) |
-| Sign in, renew apps, or manage multiple devices | [Accounts and renewals](docs/en/accounts-and-renewals.md) |
-| Use the web dashboard, install an IPA, or enable JIT | [Web and JIT](docs/en/web-and-jit.md) |
-| Connect from outside my home network | [Remote access](docs/en/remote-access.md) |
-| Diagnose a problem or protect my data | [Troubleshooting and security](docs/en/troubleshooting-and-security.md) |
+Upstream AltKeeper offers separate dashboard profiles and uses the selected profile for AltServer requests. This fork matches the device identifier (UDID) in each AltStore request to a profile learned from an authenticated pairing. Dashboard selection still controls dashboard actions.
 
-Prefer Italian? Start at [README in italiano](README.it.md) or browse the [Italian guides](docs/it/README.md).
+One Bonjour advertisement serves all enrolled phones. Different phones can refresh concurrently, and operations on the same phone are serialized. AltKeeper rejects missing, unknown, and conflicting identifiers before sending anything to a phone. AltStore handles Apple sign-in, so normal refreshes require no Apple ID password on the server.
 
-## At a glance
+## Install on Linux with Docker
 
-- **AltServer mode:** AltStore Classic can refresh and install apps through AltKeeper.
-- **Independent renewal:** renew profiles from the CLI, dashboard, or an optional schedule.
-- **Device profiles:** keep pairing, account, settings, and renewal state separate for each iPhone.
-- **Local Anisette V3:** a server on `127.0.0.1:8788` for Linux (Docker included), macOS, and
-  Windows; its native libraries are downloaded automatically when missing.
-- **JIT:** dashboard actions and an HTTP API are available to compatible clients. Developer Mode
-  and a compatible mounted Developer Disk Image are required.
+Build from this feature branch. The fork has no tagged release or prebuilt images yet. The following commands are for a fresh installation.
 
-The CLI and server support Linux, macOS, and Windows; the tray app is available on macOS and
-Windows. Docker is intended for Linux hosts that support host networking and Bonjour.
+```sh
+docker build -t altkeeper:latest .
+sudo install -d -m 700 -o "$(id -u)" -g "$(id -g)" /var/lib/altkeeper
+umask 077
+touch /var/lib/altkeeper/.env
+chmod 600 /var/lib/altkeeper/.env
+cp examples/docker-compose.yml /var/lib/altkeeper/compose.yaml
+cd /var/lib/altkeeper
+```
 
-For private vulnerability reports, see [SECURITY.md](SECURITY.md). Third-party licenses are listed
-in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+For a fresh installation, put `ALTKEEPER_DATA_DIR=/var/lib/altkeeper` and a strong `ALTKEEPER_WEB_PIN` in `.env`, then run `docker compose up -d`. For upgrades, preserve the existing data directory and PIN. The example uses Linux host networking so AltStore can discover the server over Bonjour.
+
+Open the dashboard on the server's LAN address, TCP 8787. The stock AltServer port is TCP 49500. Keep both ports on a trusted network. The web dashboard uses HTTP, and the AltServer protocol has no client authentication. Local Anisette defaults to loopback on TCP 8788.
+
+## Pair and refresh
+
+1. Use the default profile for the first iPhone. Choose **Add Device** for each additional phone.
+2. Select the new profile in the dashboard and pair its iPhone over USB. For a headless installation, pair on a trusted computer and transfer the file directly into that profile's directory over SSH. See [the pairing guide](docs/multi-device.md).
+3. Put the phone on the same Wi-Fi network. AltKeeper discovers and enrolls each paired phone automatically. Keep the phone reachable for the first enrollment.
+4. Open AltStore Classic and tap **Refresh All**. Each phone can do this independently.
+
+## Status and limitations
+
+- The automated Linux suite covers routing, enrollment, pairing isolation, concurrent requests, single-device behavior, and Anisette. Run `cargo test --locked` to check your build.
+- The earlier deployment verified that both physical phones could be reached through their own pairing records. A near-simultaneous two-phone **Refresh All** acceptance test on this public branch remains unverified.
+- The dashboard still manages device-specific accounts and optional independent renewals. An independent renewal requires the relevant Apple account. Normal AltServer refresh uses the account on the phone.
+- This project uses private Apple protocols. iOS and AltStore changes can affect discovery, pairing, or provisioning. See [troubleshooting and rollback](docs/multi-device.md) and the [security guide](docs/security.md).
+
+## Upstream and license
+
+Independent fork of [AltKeeper by Bartolomeo Russo](https://github.com/BartolomeoRusso9/altkeeper), based on v0.6.0. This fork is unaffiliated with Apple, AltStore, and the upstream project. The upstream [MIT license](LICENSE), copyright notices, and [third-party terms](THIRD-PARTY-NOTICES.md) apply as described in those files.

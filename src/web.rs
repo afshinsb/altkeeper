@@ -682,9 +682,6 @@ pub async fn serve(
         devices: tokio::sync::RwLock::new(registered),
         active_id: Mutex::new(active_id.clone()),
     });
-    if let Some(runtime) = manager.profiles.read().await.get(&active_id) {
-        crate::altserver::set_profile_dir(runtime.app.dir.clone());
-    }
     let router = device_manager_router(manager.clone());
 
     let listener = tokio::net::TcpListener::bind(bind).await.map_err(|e| {
@@ -750,6 +747,7 @@ fn create_device_runtime(
     phone: Option<SocketAddr>,
 ) -> DeviceRuntime {
     let dir = device.directory(root);
+    let phone = if device.id == "default" { phone } else { None };
     cleanup_orphaned_ipa_uploads(&dir);
     let app = Arc::new(App {
         dir: dir.clone(),
@@ -881,22 +879,20 @@ async fn select_device(
     Json(req): Json<SelectDeviceReq>,
 ) -> (StatusCode, Json<Value>) {
     let profiles = manager.profiles.read().await;
-    let Some(runtime) = profiles.get(&req.id) else {
+    if !profiles.contains_key(&req.id) {
         return json_err(StatusCode::NOT_FOUND, "Device profile not found.");
-    };
+    }
     if let Err(error) = devices::save_active(&manager.root, &req.id) {
         return json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("Cannot save selected device: {error}"),
         );
     }
-    let directory = runtime.app.dir.clone();
     drop(profiles);
     *manager
         .active_id
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = req.id.clone();
-    crate::altserver::set_profile_dir(directory);
     (
         StatusCode::OK,
         Json(json!({ "ok": true, "selected": req.id })),
@@ -1309,7 +1305,7 @@ async fn load_jit_apps(State(app): State<Arc<App>>) -> (StatusCode, Json<Value>)
 }
 
 async fn run_load_jit_apps(app: Arc<App>) {
-    let _work = crate::altserver::phone_lock();
+    let _work = crate::altserver_routes::lock(&app.dir).await;
     let result = phone::with_timeout("Listing running apps", Duration::from_secs(45), async {
         let (_, mut link) =
             phone::connect_auto_in(&app.dir, app.phone, PAIRING_FILE, |_: &str| {}).await?;
@@ -1383,7 +1379,7 @@ async fn enable_jit(
 }
 
 async fn run_enable_jit(app: Arc<App>, pid: u32) {
-    let _work = crate::altserver::phone_lock();
+    let _work = crate::altserver_routes::lock(&app.dir).await;
     let result = phone::with_timeout("Enabling JIT", Duration::from_secs(60), async {
         let (_, mut link) =
             phone::connect_auto_in(&app.dir, app.phone, PAIRING_FILE, |_: &str| {}).await?;
@@ -1926,6 +1922,7 @@ async fn restore_profile(
 }
 
 async fn run_restore_profile(app: Arc<App>, uuid: String, team: String) {
+    let _work = crate::altserver_routes::lock(&app.dir).await;
     let result: Result<String, String> = async {
         // Only original verified UUID-named files for the configured Apple team.
         if uuid.len() > 64
@@ -1964,6 +1961,7 @@ async fn run_restore_profile(app: Arc<App>, uuid: String, team: String) {
         g.job.running = false;
         g.job.ok = Some(ok);
     }
+    drop(_work);
     run_check(app).await;
 }
 
@@ -2651,6 +2649,7 @@ async fn logout(State(app): State<Arc<App>>) -> (StatusCode, Json<Value>) {
 
 /// Guarda cosa c'è sul telefono (senza toccare Apple).
 async fn run_check(app: Arc<App>) {
+    let _work = crate::altserver_routes::lock(&app.dir).await;
     app.lock().snapshot.checking = true;
     let team = apple::read_account(&app.dir).and_then(|a| a.team_id);
 
@@ -2709,6 +2708,7 @@ async fn run_renew(
     min_days: i64,
     automatic: bool,
 ) {
+    let _work = crate::altserver_routes::lock(&app.dir).await;
     let mut say = |s: &str| app.push_line(&english_job_line(s));
     let result = crate::cmd_renew(
         &app.dir,
@@ -2787,6 +2787,7 @@ async fn run_renew(
             }
         }
     }
+    drop(_work);
     run_check(app).await;
 }
 
@@ -2858,6 +2859,7 @@ fn save_app_renew_status(app: &App, lines: &[String], selected: Option<&str>) {
 }
 
 async fn run_remove_profiles(app: Arc<App>, uuids: Vec<String>) {
+    let _work = crate::altserver_routes::lock(&app.dir).await;
     let count = uuids.len();
     let result: Result<(), String> = async {
         let team = apple::read_account(&app.dir)
@@ -2888,6 +2890,7 @@ async fn run_remove_profiles(app: Arc<App>, uuids: Vec<String>) {
         g.job.running = false;
         g.job.ok = Some(ok);
     }
+    drop(_work);
     run_check(app).await;
 }
 
@@ -3204,7 +3207,7 @@ async fn install_ipa(
     app.push_line("Connecting to the iPhone to read its device identity…");
 
     let (device_name, udid, _version) = {
-        let _work = crate::altserver::phone_lock();
+        let _work = crate::altserver_routes::lock(&app.dir).await;
 
         let (_, mut link) =
             phone::connect_auto_in(&app.dir, app.phone, PAIRING_FILE, |_: &str| {}).await?;
@@ -3245,7 +3248,7 @@ async fn install_ipa(
     )
     .await?;
 
-    let _work = crate::altserver::phone_lock();
+    let _work = crate::altserver_routes::lock(&app.dir).await;
     let (via, mut link) =
         phone::connect_auto_in(&app.dir, app.phone, PAIRING_FILE, |_: &str| {}).await?;
     // Check once more immediately before installation to avoid replacing an app
